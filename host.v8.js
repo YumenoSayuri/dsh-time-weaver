@@ -156,6 +156,28 @@ const assistantTextFromEvent = messageTextFromEvent
 // An assistant reply is plain text, so replacing its content wholesale is fine;
 // a user prompt is not — it may carry image and file attachments that the model
 // must still receive.
+// Regenerate must not break tool pairing. Dropping a whole assistant message
+// removes its `tool_use` blocks while the independent `tool/result` events stay
+// in the log, and Anthropic-compatible endpoints reject an orphan tool result
+// with 400 "tool result's tool id not found" — permanently, because the
+// regenerate marker is replayed from the journal on every load.
+//
+// So "keep the tool chain" is taken literally: strip the prose and the
+// reasoning, keep every call block. A message that carried no call at all ends
+// up empty, which is exactly the old behaviour for a plain text reply.
+function keepToolBlocks(content) {
+  if (!Array.isArray(content)) return []
+  const kept = []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const kind = block.type ?? block.kind
+    if (kind === 'text') continue
+    if (kind === 'reasoning' || kind === 'thinking') continue
+    kept.push(block)
+  }
+  return kept
+}
+
 function contentWithText(content, text) {
   if (typeof content === 'string') return [{ type: 'text', text }]
   if (!Array.isArray(content)) return [{ type: 'text', text }]
@@ -289,11 +311,6 @@ export function apply(ctx) {
         const event = events[seq]
         if (!event) continue
 
-        // If marked for regenerate, omit this assistant reply so the context ends at tool results!
-        if (regenerates.has(seq)) {
-          continue
-        }
-
         const message = this.deriveEventMessage(event)
         if (message != null) {
           // An edited user prompt is swapped in place: the next turn must read
@@ -303,6 +320,13 @@ export function apply(ctx) {
             continue
           }
           if (message.role === 'assistant') {
+            // Regenerate drops the reply's prose but keeps its tool calls, so
+            // the matching tool/result events stay valid (see keepToolBlocks).
+            if (regenerates.has(seq)) {
+              const kept = keepToolBlocks(message.content)
+              if (kept.length > 0) out.push({ ...message, content: kept })
+              continue
+            }
             if (retractions.has(seq)) {
               const ph = retractions.get(seq) || globalConfig.placeholder || '.'
               out.push({ ...message, content: [{ type: 'text', text: ph }] })

@@ -47,6 +47,7 @@ const session = {
   deriveEventMessage(event) {
     if (event.type === 'user/message') return event.data
     if (event.type === 'assistant/message') return event.data.message
+    if (event.type === 'tool/result') return { role: 'tool', content: event.data?.content ?? [] }
     return null
   },
   deriveMessages() {
@@ -238,6 +239,79 @@ check('the re-ask carries the edited words', reask !== undefined && blockText(re
 check('the re-ask is a real user message, not a notice', reask !== undefined && reask.source === undefined)
 const statePending = await call('GET', '/api/time-weaver/state', undefined, '?sessionId=sess-1')
 check('a rewind range is pending for the re-ask', statePending.payload.pending?.targetSeq === userSeq)
+
+// ------------------------------------- regenerate must keep tool pairing --
+// Dropping the whole assistant message leaves its tool/result events orphaned.
+// Strict Anthropic-compatible endpoints answer that with 400 (2013), and the
+// marker is replayed from the journal, so the session never recovers.
+console.log('\nregenerate keeps tool calls paired with their results')
+const toolAsstSeq = pushEvent({
+  type: 'assistant/message',
+  data: {
+    turn: 9,
+    step: 1,
+    message: {
+      role: 'assistant',
+      id: 'a9',
+      content: [
+        { type: 'text', text: '我来查一下这个文件' },
+        { type: 'tool_use', id: 'call_1', name: 'read', input: { path: 'a.txt' } },
+        { type: 'tool_use', id: 'call_2', name: 'read', input: { path: 'b.txt' } },
+      ],
+    },
+  },
+}).seq
+session.seq = events.length
+session.surface.nodes.push(toolAsstSeq)
+
+const toolResSeq = pushEvent({
+  type: 'tool/result',
+  data: {
+    turn: 9,
+    content: [
+      { type: 'tool_result', tool_use_id: 'call_1', content: 'A' },
+      { type: 'tool_result', tool_use_id: 'call_2', content: 'B' },
+    ],
+  },
+}).seq
+session.seq = events.length
+session.surface.nodes.push(toolResSeq)
+session.surface.contentGeneration = 3
+
+const regenToolRes = await call('POST', '/api/time-weaver/regenerate', { sessionId: 'sess-1', seq: toolAsstSeq })
+check('regenerate accepted for a tool-carrying reply', regenToolRes.payload.ok === true)
+
+const projected = session.deriveMessages()
+const callIds = []
+const resultIds = []
+for (const m of projected) {
+  const blocks = Array.isArray(m.content) ? m.content : []
+  for (const b of blocks) {
+    if (b.type === 'tool_use') callIds.push(b.id)
+    if (b.type === 'tool_result') resultIds.push(b.tool_use_id)
+  }
+}
+check('the tool calls survive the regenerate', callIds.includes('call_1') && callIds.includes('call_2'))
+check('every tool result still has its call', resultIds.every((id) => callIds.includes(id)))
+check('both tool results are kept', String(resultIds.length), '2')
+check(
+  'the regenerated prose is gone from context',
+  projected.every((m) => !blockText(m.content).includes('我来查一下这个文件')),
+)
+
+// A reply that carried no tool call still disappears entirely, as before.
+const plainRegenSeq = pushEvent({
+  type: 'assistant/message',
+  data: { turn: 10, step: 1, message: { role: 'assistant', id: 'a10', content: [{ type: 'text', text: 'PLAIN REPLY' }] } },
+}).seq
+session.seq = events.length
+session.surface.nodes.push(plainRegenSeq)
+session.surface.contentGeneration = 4
+await call('POST', '/api/time-weaver/regenerate', { sessionId: 'sess-1', seq: plainRegenSeq })
+check(
+  'a text-only reply is still dropped whole',
+  session.deriveMessages().every((m) => !blockText(m.content).includes('PLAIN REPLY')),
+)
 
 console.log(failed === 0 ? '\nall checks passed' : `\n${failed} check(s) FAILED`)
 process.exit(failed === 0 ? 0 : 1)
