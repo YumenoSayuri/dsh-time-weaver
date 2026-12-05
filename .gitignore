@@ -13,3 +13,6 @@ Thumbs.db
 *.log
 *.tmp
 .cache/
+
+# Tests are local regression only — never published.
+test/
