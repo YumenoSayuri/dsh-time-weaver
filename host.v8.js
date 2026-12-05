@@ -527,10 +527,15 @@ export function apply(ctx) {
           failure = 'agent-unavailable'
         } else {
           if (agent.status === 'running') agent.cancel({ kind: 'user' }, { keepInbox: true })
+          // Every DSH message carries `source.kind`. A followup without it is
+          // dropped from the inbox and the new turn dies on `reading 'kind'`.
+          // `kind: 'user'` keeps the re-ask a real user bubble, which is what an
+          // edited prompt should look like.
           agent.followup({
             id: `tw-reask-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             role: 'user',
             content: [{ type: 'text', text: content }],
+            source: { kind: 'user' },
           })
           restarted = true
         }
@@ -538,14 +543,22 @@ export function apply(ctx) {
         failure = String(error?.message || error).slice(0, 120)
         console.error('[time-weaver] edit-user resend failed:', error)
       }
-      // Nothing will run pre-step, so an uncommitted mark would leave a pending
-      // rewind banner on screen forever. Withdraw it instead.
-      if (!restarted) {
+      // Commit the range right here instead of waiting for pre-step. pre-step
+      // only fires for a turn that actually starts, so a followup that never
+      // runs would leave the banner and the hidden tail stuck on screen with no
+      // way back — that is exactly how a session ends up looking empty.
+      if (restarted) {
+        st.ranges.push({ start: seq, end: tailSeq })
+        st.pending = null
+        session.append('hook/invoked', {
+          source: SOURCE, phase: 'commit', targetSeq: seq, hiddenFrom: seq, hiddenTo: tailSeq,
+        })
+      } else {
         st.pending = null
         session.append('hook/invoked', { source: SOURCE, phase: 'cancel', targetSeq: seq })
-        st.scannedSeq = session.seq
-        st.rev += 1
       }
+      st.scannedSeq = session.seq
+      st.rev += 1
     }
 
     diagLine({

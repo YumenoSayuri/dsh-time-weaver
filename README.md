@@ -157,6 +157,27 @@ dsh-time-weaver/
 
 ## 版本历史
 
+### 1.0.19 (2026-12-05 09:33)
+- 修复编辑/设置弹窗被压在底部并裁掉下半截：宿主 0.2.2+ 的输入框容器 `.composerSeat` 带 `will-change:transform`，会让它成为 `position:fixed` 的包含块；弹窗原本挂在 `conversation.input.overlay` 槽位里，于是以输入框为参照系定位。现在两个弹窗都经 `ReactDOM.createPortal` 挂到 `document.body`，恢复以视口为参照。React 树位置不变，状态与事件不受影响；`react-dom` 取不到时自动退回原地渲染。
+- 弹窗补上 Esc 关闭与打开即聚焦：Portal 到 body 后焦点仍留在原输入框，不主动收焦点会出现「弹窗开着、字打到后面的输入框里」。编辑弹窗聚焦 textarea 并把光标放到末尾；设置弹窗只接 Esc 不抢焦点，避免点开想选预设时多一次失焦。Esc 用捕获阶段拦截并阻止冒泡，防止穿透到宿主的「打断当前回合」。
+- 修复 `rwApply` 的空转：它挂在 `document.body` 的 `MutationObserver` 上，流式输出每帧都会触发，而此前无论有没有编辑/撤回/回溯状态都会跑一趟全量 `querySelectorAll` 加逐行判定。现在「无任何状态且当前没有已隐藏的行」时直接早退；判据必须带上「没有已隐藏的行」，否则状态刚清空时隐藏的行会永远留在屏幕上（取消回溯正是这条路径）。
+- 测试新增一条守卫：范围隐藏后清空状态必须能把行恢复出来，且第二次空跑是 no-op。
+
+### 1.0.18 (2026-11-29 16:22)
+- 修复长段落用户气泡在重渲染后变窄：1.0.17 把与原生相同的 `min(chat宽×.702, 82%)` 上限写在了 `.tw-stack` 上，但工厂渲染路径里原生 `userStack` 自身还带同一层上限——82% 嵌套两次，宽窗口下气泡被压到 525px 的 82%（约 430px），永远比原生回显窄一截，与窗口宽度无关。
+- 宽度上限从 `.tw-stack` 移除，`.tw-stack` 保持 `width:100%` 与原生 `userRow` 一致撑满整行；原生 `userStack` 的百分比上限此时相对整行宽度计算，与本地回显完全一致。回退渲染路径（无工厂槽位时）的上限改由 `.tw-bubble` 与 `.tw-images` 各自携带。
+- 测试新增两条宽度护栏：`.tw-stack` 不得携带 max-width、`.tw-bubble` 必须携带与原生一致的上限表达式。
+
+### 1.0.17 (2026-11-28 10:05)
+- 修复用户消息发出后气泡「变形」：DSH 从点击发送起先用原生 `PendingSubmissionBubble`（直接调用 `UserStyleBubble`，不经过 `conversation.chat.node` 槽位）显示本地回显，宿主写入正式 `user/message` 后才切到插件的 `UserNodeView`；两者样式不一致，切换瞬间字号变大、折行变多。
+- 用户气泡样式改为与原生 `MessageItem` 完全一致：字号 `var(--dsh-content-font-size,14px)`（原写死 16px）、行高 `calc(22px + var(--dsh-content-font-delta,0px))`（原写死 24px）、圆角 `var(--dsw-radius-xl)`（原写死 22px）、换行改为 `pre-wrap` + `break-word`。
+- `.tw-stack` 宽度上限改为与原生 `userStack` 同一表达式 `min(calc(var(--dsh-chat-content-width,748px) * .702), 82%)`，不再写死 525px；聊天区宽度变化时与原生同步缩放。
+
+### 1.0.16 (2026-11-27 23:37)
+- 修复「保存并重新生成」把整个会话变成空白：唤醒新一轮的 `followup` 消息缺少 `source.kind`，DSH 在读 `message.source.kind` 时抛 `Cannot read properties of undefined (reading 'kind')`，消息被 inbox 丢弃、新回合直接失败。现在补上 `source: { kind: 'user' }`，重问以正常用户气泡出现。
+- 区间固化改为「发起成功即落盘」：此前依赖下一回合的 `agent/pre-step` 提交，而 `pre-step` 只在回合真正启动时才触发——followup 失败或回合崩溃时区间永不提交，待定横幅与隐藏尾部会**永久留在屏幕上**，表现为会话记录全部消失。现在 followup 一成功就立即写入 `commit` 事件；失败则写 `cancel` 回滚，不会留下悬挂状态。
+- 已卡住的会话：重启 DSH 后打开该会话，点横幅上的「✕ 取消回溯」即可恢复全部记录（隐藏区间从未真正提交）。
+
 ### 1.0.15 (2026-11-22 12:44)
 - 修复重新生成破坏工具配对：此前 `deriveMessages` 对标记为 regenerate 的回复**跳过整条 `assistant/message`**（含 `tool_use` 块），而 `tool/result` 是独立事件、会被保留，于是产生孤儿 `tool_result`。Anthropic 兼容端点会以 400（`tool result's tool id not found`，错误码 2013）拒绝整个请求，且该标记从日志回放、持久有效，导致会话**永久无法继续**。
 - 现在按「保全工具链」的字面语义处理：重新生成只摘掉正文与推理块，**保留全部工具调用块**，使 `tool_use` 与后续 `tool_result` 继续成对出现；纯文本回复仍然整条剔除，行为不变。

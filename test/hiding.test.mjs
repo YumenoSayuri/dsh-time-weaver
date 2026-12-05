@@ -224,6 +224,20 @@ scene(); setState('s')
 D.rwApply('s')
 check('everything visible', shown(), '.......')
 
+console.log('\nidle short-circuit must still release hidden rows')
+// rwApply 在「无任何状态」时会早退（它挂在 body 的 MutationObserver 上，
+// 流式输出每帧都会触发）。但早退不能发生在「还有行被藏着」的时候 ——
+// 取消回溯正是这条路径：状态刚清空，上一次隐藏留下的 display:none 还挂着。
+scene(); setState('s', { ranges: [{ start: 2, end: 5 }] })
+D.rwApply('s')
+check('range hides the tail first', shown(), '..HHHHH')
+setState('s')
+D.rwApply('s')
+check('clearing state releases the hidden rows', shown(), '.......')
+// 再跑一次：此时既无状态、也没有隐藏行，走的是早退分支，屏幕不该变。
+D.rwApply('s')
+check('a second idle pass is a no-op', shown(), '.......')
+
 console.log('\nprevious row state must not leak into the next row')
 // Range [2,3] hides u2 and the assistant row after it. u4/a5 come after the
 // range and previously inherited the previous row's hidden verdict.
@@ -454,6 +468,12 @@ console.log('\nuser bubble width guards')
 check('stack has a definite width', String(/\.tw-stack\{[^}]*width:100%/.test(src)), 'true')
 check('factory has a definite width', String(/\.tw-factory\{[^}]*width:100%/.test(src)), 'true')
 check('factory right-aligns the host stack', String(/\.tw-factory\{[^}]*align-items:flex-end/.test(src)), 'true')
+// The percentage width cap must live on the fallback bubble, not on .tw-stack:
+// factory content is the native userStack, which carries the same
+// min(chat-width * .702, 82%) cap itself. Capping .tw-stack as well nests the
+// 82% term twice and narrows long bubbles to ~82% of the native width.
+check('stack carries no width cap', String(/\.tw-stack\{[^}]*max-width/.test(src)), 'false')
+check('the fallback bubble carries the width cap', String(/\.tw-bubble\{[^}]*max-width:min\(calc\(var\(--dsh-chat-content-width,748px\) \* \.702\),82%\)/.test(src)), 'true')
 
 console.log(failed === 0 ? '\nall checks passed' : `\n${failed} check(s) FAILED`)
 process.exit(failed === 0 ? 0 : 1)

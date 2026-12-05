@@ -236,9 +236,17 @@ check('resend accepted and restarted', resendRes.payload.ok === true && resendRe
 check('resend wakes the agent once', followups.length === beforeFollowups + 1)
 const reask = followups.at(-1)
 check('the re-ask carries the edited words', reask !== undefined && blockText(reask.content) === '再问一次')
-check('the re-ask is a real user message, not a notice', reask !== undefined && reask.source === undefined)
+// DSH reads `message.source.kind`; a followup without it is dropped from the
+// inbox and the new turn dies on `reading 'kind'`.
+check('the re-ask carries a user source kind', reask?.source?.kind === 'user')
 const statePending = await call('GET', '/api/time-weaver/state', undefined, '?sessionId=sess-1')
-check('a rewind range is pending for the re-ask', statePending.payload.pending?.targetSeq === userSeq)
+// The range is committed when the re-ask is issued, not when pre-step runs: a
+// turn that never starts must not leave a banner and a hidden tail behind.
+check('no pending rewind is left behind', statePending.payload.pending === null)
+check(
+  'the rewind range is already committed',
+  (statePending.payload.ranges ?? []).some((r) => r.start === userSeq),
+)
 
 // ------------------------------------- regenerate must keep tool pairing --
 // Dropping the whole assistant message leaves its tool/result events orphaned.

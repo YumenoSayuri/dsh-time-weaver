@@ -23,6 +23,24 @@ window.__ModuleLoader__.load({
       ReactDOMClient = null
     }
 
+    // 弹窗必须挂到 document.body。
+    // 宿主 0.2.2+ 的输入框容器 .composerSeat 带 will-change:transform，
+    // 会让它成为 position:fixed 的包含块 —— 弹窗若留在 conversation.input.overlay
+    // 槽位里，就会以输入框为参照系，被压在底部并裁掉下半截。
+    var ReactDOM = null
+    try {
+      if (typeof require === 'function') ReactDOM = require('react-dom')
+    } catch (e) {
+      ReactDOM = null
+    }
+
+    function portalToBody(node) {
+      if (ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined') {
+        return ReactDOM.createPortal(node, document.body)
+      }
+      return node
+    }
+
     // Labels the host MarkdownText needs for code-block chrome. The assistant
     // body renderer passes the full locale table; the plugin only needs these
     // stable keys, so a compact literal keeps the edit layer independent of
@@ -875,6 +893,31 @@ window.__ModuleLoader__.load({
       var retractions = st.retractions || new Map()
       var pendingFrom = st.pending && typeof st.pending.targetSeq === 'number' ? st.pending.targetSeq : null
 
+      // 无状态时早退：本函数被 MutationObserver 挂在 document.body 上，
+      // 每次聊天区任何变动（流式输出每帧都在变）都会进来一次。没有编辑、
+      // 撤回、回溯状态时下面那趟 querySelectorAll + 逐行判定纯属白跑。
+      //
+      // 但不能只看状态为空就退 —— 本函数同时负责「把隐藏的行恢复回来」。
+      // 状态刚被清空的那一次必须仍然跑一趟，否则已经 display:none 的行
+      // 会永远留在屏幕上。所以判据是「无状态 且 当前没有已隐藏的行」。
+      var noState = ranges.length === 0
+        && regens.size === 0
+        && retractions.size === 0
+        && pendingFrom === null
+        && !(st.edits && st.edits.size > 0)
+        && !(st.userEdits && st.userEdits.size > 0)
+      if (noState) {
+        var liveRows = document.querySelectorAll('[data-chat-flow-key]')
+        if (!liveRows || liveRows.length === 0) {
+          liveRows = document.querySelectorAll('[data-xsj-seq]')
+        }
+        var anyHidden = false
+        for (var h = 0; liveRows && h < liveRows.length; h += 1) {
+          if (liveRows[h].getAttribute('data-tw-hidden') !== null) { anyHidden = true; break }
+        }
+        if (!anyHidden) return
+      }
+
       // Stamp first: retracted rows are located by their pristine text, then
       // hidden by the verdict pass below.
       var applied = 0
@@ -1282,6 +1325,39 @@ window.__ModuleLoader__.load({
       return null
     }
 
+    // 弹窗的通用交互：Esc 关闭 + 打开时把焦点放进弹窗。
+    //
+    // Portal 到 document.body 之后，弹窗在 DOM 上已经不在输入框那一层了，
+    // 但键盘焦点仍停在原处。不主动收焦点的话，用户按下 Esc 或直接打字，
+    // 事件会落在后面的输入框上——表现为「弹窗开着，但字打到输入框里去了」。
+    // 这两个行为以前在槽位里靠宿主那层的焦点管理隐式成立，移出来就得自己补。
+    function useDialogBehavior(props, focusSelector) {
+      React.useEffect(() => {
+        function onKeyDown(event) {
+          if (event.key !== 'Escape') return
+          // 别让 Esc 穿透到宿主那层（那里 Esc 可能触发「打断当前回合」）。
+          event.stopPropagation()
+          event.preventDefault()
+          if (typeof props.onClose === 'function') props.onClose()
+        }
+        document.addEventListener('keydown', onKeyDown, true)
+        return () => { document.removeEventListener('keydown', onKeyDown, true) }
+      }, [props.onClose])
+
+      React.useEffect(() => {
+        var node = document.querySelector(focusSelector)
+        if (node === null) return
+        try {
+          node.focus()
+          // 光标放到末尾，长文本可以直接续写而不是从头覆盖。
+          if (typeof node.setSelectionRange === 'function') {
+            var end = node.value.length
+            node.setSelectionRange(end, end)
+          }
+        } catch (e) {}
+      }, [])
+    }
+
     function EditDialog(props) {
       var sid = props.sessionId
       var seq = props.seq
@@ -1294,6 +1370,9 @@ window.__ModuleLoader__.load({
       var subState = React.useState(false)
       var submitting = subState[0]
       var setSubmitting = subState[1]
+
+      // 编辑弹窗：Esc 取消，打开即把焦点放到 textarea 末尾。
+      useDialogBehavior(props, '.tw-edit-modal .tw-textarea')
 
       function commit(resend) {
         if (submitting) return
@@ -1367,17 +1446,19 @@ window.__ModuleLoader__.load({
         key: 'save',
       }, submitting ? L.saving : L.save))
 
-      return React.createElement('div', { className: 'tw-modal-overlay', onClick: props.onClose },
-        React.createElement('div', { className: 'tw-modal tw-edit-modal', onClick: (e) => e.stopPropagation() },
-          React.createElement('h3', { className: 'tw-modal-title' }, isUser ? L.editUserTitle : L.editTitle),
-          React.createElement('p', { className: 'tw-hint' }, isUser ? L.editUserHint : L.editHint),
-          React.createElement('textarea', {
-            className: 'tw-textarea',
-            value: text,
-            onChange: (e) => setText(e.target.value),
-            rows: 8,
-          }),
-          React.createElement('div', { className: 'tw-modal-footer' }, footer)
+      return portalToBody(
+        React.createElement('div', { className: 'tw-modal-overlay', onClick: props.onClose },
+          React.createElement('div', { className: 'tw-modal tw-edit-modal', onClick: (e) => e.stopPropagation() },
+            React.createElement('h3', { className: 'tw-modal-title' }, isUser ? L.editUserTitle : L.editTitle),
+            React.createElement('p', { className: 'tw-hint' }, isUser ? L.editUserHint : L.editHint),
+            React.createElement('textarea', {
+              className: 'tw-textarea',
+              value: text,
+              onChange: (e) => setText(e.target.value),
+              rows: 8,
+            }),
+            React.createElement('div', { className: 'tw-modal-footer' }, footer)
+          )
         )
       )
     }
@@ -1390,6 +1471,10 @@ window.__ModuleLoader__.load({
       var ph = phState[0]
       var setPh = phState[1]
 
+      // 设置弹窗：Esc 关闭。这里不抢焦点 —— 设置里主要是点预设按钮，
+      // 自动聚焦到文本框会让「点开就想选个预设」的操作多一次点击失焦。
+      useDialogBehavior(props, '.tw-modal:not(.tw-edit-modal) .tw-input')
+
       function save(newPh) {
         setPh(newPh)
         post('/config', { placeholder: newPh }).then((res) => {
@@ -1399,32 +1484,34 @@ window.__ModuleLoader__.load({
         }).catch(() => {})
       }
 
-      return React.createElement('div', { className: 'tw-modal-overlay', onClick: props.onClose },
-        React.createElement('div', { className: 'tw-modal', onClick: (e) => e.stopPropagation() },
-          React.createElement('h3', { className: 'tw-modal-title' }, L.settings),
-          React.createElement('div', { className: 'tw-modal-body' },
-            React.createElement('label', { className: 'tw-label' }, 'AI 回复撤回/删除时的占位符内容：'),
-            React.createElement('div', { className: 'tw-preset-row' },
-              ['.', ' ', '[已撤回此条输出]', '(已删除)'].map((preset) =>
-                React.createElement('button', {
-                  key: preset,
-                  type: 'button',
-                  className: 'tw-preset-btn ' + (ph === preset ? 'active' : ''),
-                  onClick: () => save(preset),
-                }, preset === ' ' ? '空格 (" ")' : preset)
-              )
+      return portalToBody(
+        React.createElement('div', { className: 'tw-modal-overlay', onClick: props.onClose },
+          React.createElement('div', { className: 'tw-modal', onClick: (e) => e.stopPropagation() },
+            React.createElement('h3', { className: 'tw-modal-title' }, L.settings),
+            React.createElement('div', { className: 'tw-modal-body' },
+              React.createElement('label', { className: 'tw-label' }, 'AI 回复撤回/删除时的占位符内容：'),
+              React.createElement('div', { className: 'tw-preset-row' },
+                ['.', ' ', '[已撤回此条输出]', '(已删除)'].map((preset) =>
+                  React.createElement('button', {
+                    key: preset,
+                    type: 'button',
+                    className: 'tw-preset-btn ' + (ph === preset ? 'active' : ''),
+                    onClick: () => save(preset),
+                  }, preset === ' ' ? '空格 (" ")' : preset)
+                )
+              ),
+              React.createElement('input', {
+                type: 'text',
+                className: 'tw-input',
+                value: ph,
+                onChange: (e) => save(e.target.value),
+                placeholder: '输入自定义占位文本...',
+              }),
+              React.createElement('p', { className: 'tw-hint' }, '提示：点击 AI 消息的删除/撤回时，正文将替换为上方设定的占位符，既阻断旧内容，又完美保全前置工具调用历史。')
             ),
-            React.createElement('input', {
-              type: 'text',
-              className: 'tw-input',
-              value: ph,
-              onChange: (e) => save(e.target.value),
-              placeholder: '输入自定义占位文本...',
-            }),
-            React.createElement('p', { className: 'tw-hint' }, '提示：点击 AI 消息的删除/撤回时，正文将替换为上方设定的占位符，既阻断旧内容，又完美保全前置工具调用历史。')
-          ),
-          React.createElement('div', { className: 'tw-modal-footer' },
-            React.createElement('button', { className: 'tw-btn tw-btn-primary', onClick: props.onClose, type: 'button' }, L.close)
+            React.createElement('div', { className: 'tw-modal-footer' },
+              React.createElement('button', { className: 'tw-btn tw-btn-primary', onClick: props.onClose, type: 'button' }, L.close)
+            )
           )
         )
       )
@@ -1513,9 +1600,9 @@ window.__ModuleLoader__.load({
 
     var TW_CSS = [
       '.tw-row{display:flex;flex-direction:column;align-items:flex-end;gap:6px;min-width:0}',
-      '.tw-stack{display:flex;flex-direction:column;align-items:flex-end;gap:8px;min-width:0;width:100%;max-width:min(525px,82%)}',
-      '.tw-bubble{background:var(--dsw-specific-bubble,rgba(127,127,127,.14));color:var(--dsw-alias-label-primary,inherit);border-radius:22px;padding:10px 16px;font-size:16px;line-height:24px;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}',
-      '.tw-images{display:flex;justify-content:flex-end;max-width:100%}',
+      '.tw-stack{display:flex;flex-direction:column;align-items:flex-end;gap:8px;min-width:0;width:100%}',
+      '.tw-bubble{background:var(--dsw-specific-bubble,rgba(127,127,127,.14));color:var(--dsw-alias-label-primary,inherit);border-radius:var(--dsw-radius-xl,22px);padding:10px 16px;font-size:var(--dsh-content-font-size,14px);line-height:calc(22px + var(--dsh-content-font-delta,0px));max-width:min(calc(var(--dsh-chat-content-width,748px) * .702),82%);box-sizing:border-box;white-space:pre-wrap;word-break:break-word}',
+      '.tw-images{display:flex;justify-content:flex-end;max-width:min(calc(var(--dsh-chat-content-width,748px) * .702),82%)}',
       '.tw-text{white-space:pre-wrap;word-break:break-word}',
       '.tw-factory{display:flex;flex-direction:column;align-items:flex-end;width:100%;min-width:0;max-width:100%}',
       '.tw-actions{display:flex;align-items:center;gap:2px;height:28px}',
