@@ -93,6 +93,12 @@ function eventAt(session, seq) {
   return typeof session.eventAt === 'function' ? session.eventAt(seq) : eventsOf(session)?.[seq]
 }
 
+function parseNonNegInt(v) {
+  if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return v
+  if (typeof v === 'string' && /^\d+$/.test(v)) return parseInt(v, 10)
+  return undefined
+}
+
 function resolveSeq(session, body) {
   if (typeof body?.seq === 'number' && Number.isSafeInteger(body.seq) && body.seq >= 0) {
     return body.seq
@@ -103,6 +109,18 @@ function resolveSeq(session, body) {
     for (let i = events.length - 1; i >= 0; i--) {
       const ev = events[i]
       if (ev.data?.id === mid || ev.data?.message?.id === mid || ev.data?.finalNode?.messageId === mid) {
+        return ev.seq
+      }
+    }
+  }
+  const turnNum = parseNonNegInt(body?.turn)
+  const stepNum = parseNonNegInt(body?.step)
+  if (turnNum !== undefined && stepNum !== undefined) {
+    const events = eventsOf(session) ?? []
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]
+      if (ev?.type !== 'assistant/message') continue
+      if (turnOfSeq(session, ev.seq) === turnNum && stepOfSeq(session, ev.seq) === stepNum) {
         return ev.seq
       }
     }
@@ -120,6 +138,20 @@ function turnOfSeq(session, seq) {
   for (let i = start; i >= 0; i--) {
     const turn = events[i]?.data?.turn
     if (typeof turn === 'number') return turn
+  }
+  return undefined
+}
+
+function stepOfSeq(session, seq) {
+  const direct = eventAt(session, seq)?.data?.step
+  if (typeof direct === 'number') return direct
+  const turn = turnOfSeq(session, seq)
+  const events = eventsOf(session) ?? []
+  const start = Math.min(seq, events.length - 1)
+  for (let i = start; i >= 0; i--) {
+    const ev = events[i]
+    if (turn !== undefined && typeof ev?.data?.turn === 'number' && ev.data.turn !== turn) break
+    if (typeof ev?.data?.step === 'number') return ev.data.step
   }
   return undefined
 }
@@ -183,17 +215,20 @@ function contentWithText(content, text) {
   if (!Array.isArray(content)) return [{ type: 'text', text }]
   const out = []
   let placed = false
+  const hasNonText = content.some((b) => b !== null && typeof b === 'object' && b.type !== 'text' && b.kind !== 'text')
   for (const block of content) {
     if (block !== null && typeof block === 'object' && (block.type === 'text' || block.kind === 'text')) {
       if (!placed) {
-        out.push({ ...block, text })
+        // When clearing prose on a tool-carrying step, omit an empty text block
+        // so strict endpoints never see `{ type: 'text', text: '' }` next to tool_use.
+        if (text !== '' || !hasNonText) out.push({ ...block, text })
         placed = true
       }
       continue
     }
     out.push(block)
   }
-  if (!placed) out.unshift({ type: 'text', text })
+  if (!placed && (text !== '' || !hasNonText)) out.unshift({ type: 'text', text })
   return out
 }
 
@@ -329,11 +364,13 @@ export function apply(ctx) {
             }
             if (retractions.has(seq)) {
               const ph = retractions.get(seq) || globalConfig.placeholder || '.'
-              out.push({ ...message, content: [{ type: 'text', text: ph }] })
+              out.push({ ...message, content: contentWithText(message.content, ph) })
               continue
             }
             if (edits.has(seq)) {
-              out.push({ ...message, content: [{ type: 'text', text: edits.get(seq) }] })
+              // Intermediate assistant steps carry tool_use blocks alongside prose;
+              // replace only the text block so tool pairing stays intact.
+              out.push({ ...message, content: contentWithText(message.content, edits.get(seq)) })
               continue
             }
           }
@@ -479,7 +516,7 @@ export function apply(ctx) {
     session.append('hook/invoked', { source: SOURCE, phase: 'edit', seq, content })
     st.scannedSeq = session.seq
     st.rev += 1
-    writeJson(res, 200, { ok: true, seq, content, turn: turnOfSeq(session, seq) })
+    writeJson(res, 200, { ok: true, seq, content, turn: turnOfSeq(session, seq), step: stepOfSeq(session, seq) })
   }
 
   async function onEditUser(req, res) {
@@ -657,9 +694,14 @@ export function apply(ctx) {
     if (session === undefined) return writeJson(res, 404, { ok: false, error: 'unknown session' })
     const mid = url.searchParams.get('messageId')
     const seqStr = url.searchParams.get('seq')
+    const turnStr = url.searchParams.get('turn')
+    const stepStr = url.searchParams.get('step')
     let targetSeq = seqStr ? parseInt(seqStr, 10) : undefined
     if (targetSeq === undefined && mid) {
       targetSeq = resolveSeq(session, { messageId: mid })
+    }
+    if (targetSeq === undefined && turnStr !== null && stepStr !== null) {
+      targetSeq = resolveSeq(session, { turn: turnStr, step: stepStr })
     }
     if (targetSeq === undefined) return writeJson(res, 400, { ok: false, error: 'message not found' })
     const st = stateFor(String(session.id))
@@ -674,6 +716,7 @@ export function apply(ctx) {
       role: isUser ? 'user' : 'assistant',
       text,
       turn: turnOfSeq(session, targetSeq),
+      step: isUser ? undefined : stepOfSeq(session, targetSeq),
       isRetracted: st.retractions.has(targetSeq),
       isEdited: edited.has(targetSeq),
     })
@@ -696,6 +739,7 @@ export function apply(ctx) {
         content,
         originalText: messageTextFromEvent(eventAt(session, seq)),
         turn: turnOfSeq(session, seq),
+        step: stepOfSeq(session, seq),
       })),
       userEdits: Array.from(st.userEdits.entries()).map(([seq, content]) => ({
         seq,
@@ -708,10 +752,12 @@ export function apply(ctx) {
         placeholder,
         originalText: assistantTextFromEvent(eventAt(session, seq)),
         turn: turnOfSeq(session, seq),
+        step: stepOfSeq(session, seq),
       })),
       regenerates: Array.from(st.regenerates).map((seq) => ({
         seq,
         turn: turnOfSeq(session, seq),
+        step: stepOfSeq(session, seq),
         originalText: assistantTextFromEvent(eventAt(session, seq)),
       })),
       config: globalConfig,

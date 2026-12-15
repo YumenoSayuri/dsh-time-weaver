@@ -249,6 +249,7 @@ window.__ModuleLoader__.load({
           regenerates: new Set(),
           sourceTexts: new Map(),
           turnBySeq: new Map(),
+          stepBySeq: new Map(),
           config: { placeholder: '.' },
           version: 0,
           fetchFailed: false,
@@ -274,12 +275,14 @@ window.__ModuleLoader__.load({
         var editsMap = new Map()
         var sourceMap = new Map()
         var turnMap = new Map()
+        var stepMap = new Map()
         if (Array.isArray(res.edits)) {
           res.edits.forEach((e) => {
             if (typeof e.seq === 'number' && typeof e.content === 'string') {
               editsMap.set(e.seq, e.content)
               if (typeof e.originalText === 'string' && e.originalText !== '') sourceMap.set(e.seq, e.originalText)
               if (typeof e.turn === 'number') turnMap.set(e.seq, e.turn)
+              if (typeof e.step === 'number') stepMap.set(e.seq, e.step)
             }
           })
         }
@@ -300,6 +303,7 @@ window.__ModuleLoader__.load({
               retMap.set(item.seq, item.placeholder)
               if (typeof item.originalText === 'string' && item.originalText !== '') sourceMap.set(item.seq, item.originalText)
               if (typeof item.turn === 'number') turnMap.set(item.seq, item.turn)
+              if (typeof item.step === 'number') stepMap.set(item.seq, item.step)
             } else if (typeof item === 'number') retMap.set(item, '.')
           })
         }
@@ -314,6 +318,7 @@ window.__ModuleLoader__.load({
             regSet.add(item.seq)
             if (typeof item.originalText === 'string' && item.originalText !== '') sourceMap.set(item.seq, item.originalText)
             if (typeof item.turn === 'number') turnMap.set(item.seq, item.turn)
+            if (typeof item.step === 'number') stepMap.set(item.seq, item.step)
           })
         }
         writeState(sid, {
@@ -325,6 +330,7 @@ window.__ModuleLoader__.load({
           regenerates: regSet,
           sourceTexts: sourceMap,
           turnBySeq: turnMap,
+          stepBySeq: stepMap,
           config: res.config || { placeholder: '.' },
           fetchFailed: false,
         })
@@ -467,6 +473,7 @@ window.__ModuleLoader__.load({
         var next = null
         var nextLen = 0
         for (var j = 0; j < kids.length; j++) {
+          if (kids[j].getAttribute && kids[j].getAttribute('data-tw-step-actions') === '1') continue
           var len2 = twNorm(kids[j].textContent).length
           if (len2 >= parentLen * 0.85 && len2 > nextLen) { next = kids[j]; nextLen = len2 }
         }
@@ -476,9 +483,25 @@ window.__ModuleLoader__.load({
       return cur === row ? [] : [cur]
     }
 
+    function twParseAssistantStep(row) {
+      if (!row || typeof row.getAttribute !== 'function') return null
+      if (row.getAttribute('data-chat-flow-kind') !== 'assistant-step') return null
+      var key = row.getAttribute('data-chat-node-key') || row.getAttribute('data-chat-flow-key') || ''
+      var m = /(?:^|:)assistant-step:?(\d+):(\d+)$/.exec(key)
+      if (!m) return null
+      return { turn: Number(m[1]), step: Number(m[2]) }
+    }
+
+    function twIsProcessMember(row) {
+      if (!row) return false
+      if (row.hasAttribute && row.hasAttribute('data-turn-process-member')) return true
+      if (typeof row.closest === 'function' && row.closest('[data-step-process-content]')) return true
+      return false
+    }
+
     // Rank rows of a turn for editing. A folded turn has a turn-process
-    // controller row ("已完成，用时 N 秒") plus the real answer row; the
-    // controller must never be picked, or the edit silently targets chrome.
+    // controller row ("已完成，用时 N 秒") plus intermediate process steps and
+    // the final answer row; when step is unknown, prefer the final answer.
     function twEditScore(row) {
       var kind = row.getAttribute('data-chat-flow-kind')
       var part = row.getAttribute('data-chat-group-part')
@@ -487,14 +510,30 @@ window.__ModuleLoader__.load({
       if (kind === 'assistant-step') score += 500
       if (part === 'response') score += 200
       if (part === 'reasoning') score -= 800
+      if (twIsProcessMember(row)) score -= 400
       if (twMarkdownBlocks(row).length > 0) score += 100
       if (kind === 'turn-process') score += 10
       score += Math.min(twNorm(row.textContent).length, 400)
       return score
     }
 
-    function twEditRowForSeq(seq, needle, turn) {
+    function twEditRowForSeq(seq, needle, turn, step) {
+      var all = twReplyRows()
+      for (var s = 0; s < all.length; s++) {
+        if (all[s].getAttribute('data-tw-seq') === String(seq) && all[s].getAttribute('data-chat-group-part') !== 'reasoning') {
+          return all[s]
+        }
+      }
       var rows = twRowsForTurn(turn)
+      // Exact (turn, step) match: distinguishes intermediate assistant-step rows
+      // inside "已完成分析" from the closing answer of the same turn.
+      if (typeof step === 'number' && rows.length > 0) {
+        for (var p = 0; p < rows.length; p++) {
+          if (rows[p].getAttribute('data-chat-group-part') === 'reasoning') continue
+          var parsed = twParseAssistantStep(rows[p])
+          if (parsed !== null && parsed.step === step) return rows[p]
+        }
+      }
       var best = null
       var bestScore = -1
       for (var i = 0; i < rows.length; i++) {
@@ -504,10 +543,6 @@ window.__ModuleLoader__.load({
       }
       if (best !== null) return best
       // Cold/legacy state without a turn: stamped row, then unique text.
-      var all = twReplyRows()
-      for (var j = 0; j < all.length; j++) {
-        if (all[j].getAttribute('data-tw-seq') === String(seq)) return all[j]
-      }
       if (needle === '') return null
       var matches = []
       for (var k = 0; k < all.length; k++) {
@@ -804,6 +839,7 @@ window.__ModuleLoader__.load({
       if (!st) return 0
       var sources = st.sourceTexts || new Map()
       var turns = st.turnBySeq || new Map()
+      var steps = st.stepBySeq || new Map()
       var rows = twReplyRows()
       if (rows.length === 0 && !(st.userEdits && st.userEdits.size > 0)) return 0
       var applied = 0
@@ -811,7 +847,7 @@ window.__ModuleLoader__.load({
       var applyOne = function (seq, next) {
         if (typeof next !== 'string') return
         var needle = twNorm(sources.get(seq))
-        var row = twEditRowForSeq(seq, needle, turns.get(seq))
+        var row = twEditRowForSeq(seq, needle, turns.get(seq), steps.get(seq))
         if (row === null) return
         row.setAttribute('data-tw-seq', String(seq))
         if (twApplyEditToRow(row, needle, next)) applied += 1
@@ -885,6 +921,133 @@ window.__ModuleLoader__.load({
       } catch (e) {}
     }
 
+    var twStepEditBusy = false
+
+    function twOpenStepEdit(sid, turn, step) {
+      if (twStepEditBusy || !sid || typeof get !== 'function') return
+      twStepEditBusy = true
+      get('/message?sessionId=' + encodeURIComponent(sid) + '&turn=' + encodeURIComponent(String(turn)) + '&step=' + encodeURIComponent(String(step)))
+        .then(function (res) {
+          if (res && res.ok === true) {
+            activeModal = {
+              type: 'edit',
+              sessionId: sid,
+              seq: res.seq,
+              text: res.text || '',
+              turn: typeof res.turn === 'number' ? res.turn : turn,
+              step: typeof res.step === 'number' ? res.step : step,
+            }
+            if (typeof emit === 'function') emit()
+          }
+        })
+        .catch(function () {})
+        .then(function () { twStepEditBusy = false })
+    }
+
+    function twDirectStepActions(row) {
+      var kids = row.children || []
+      for (var i = 0; i < kids.length; i += 1) {
+        if (kids[i] && kids[i].getAttribute && kids[i].getAttribute('data-tw-step-actions') === '1') {
+          return kids[i]
+        }
+      }
+      return null
+    }
+
+    // Inject a lightweight hover edit button onto intermediate assistant-step
+    // rows (e.g. progress commentary inside `已完成分析`), which no longer have
+    // a `conversation.chat.assistant-actions` slot in newer DSH builds.
+    function twSyncStepButtons(sid) {
+      var allFlow = document.querySelectorAll('[data-chat-flow-key]')
+      if (!allFlow || allFlow.length === 0) return
+      var stepRows = []
+      var maxStepByTurn = new Map()
+      for (var i = 0; i < allFlow.length; i += 1) {
+        var r = allFlow[i]
+        if (!r || !r.getAttribute || r.getAttribute('data-chat-flow-kind') !== 'assistant-step') continue
+        stepRows.push(r)
+        if (r.getAttribute('data-chat-group-part') === 'reasoning') continue
+        var p = twParseAssistantStep(r)
+        if (!p) continue
+        var prevMax = maxStepByTurn.get(p.turn)
+        if (prevMax === undefined || p.step > prevMax) maxStepByTurn.set(p.turn, p.step)
+      }
+      for (var j = 0; j < stepRows.length; j += 1) {
+        var row = stepRows[j]
+        var parsed = row.getAttribute('data-chat-group-part') === 'reasoning' ? null : twParseAssistantStep(row)
+        var isStreaming = false
+        try {
+          if (typeof row.querySelector === 'function' && row.querySelector('[data-streaming="true"]') !== null) {
+            isStreaming = true
+          }
+        } catch (e) {}
+        var eligible = parsed !== null
+          && !isStreaming
+          && twMarkdownBlocks(row).length > 0
+          && (twIsProcessMember(row) || parsed.step < maxStepByTurn.get(parsed.turn))
+        var existing = twDirectStepActions(row)
+        if (!eligible) {
+          if (existing !== null) {
+            try {
+              if (typeof existing.remove === 'function') existing.remove()
+              else if (existing.parentNode && typeof existing.parentNode.removeChild === 'function') existing.parentNode.removeChild(existing)
+            } catch (e) {}
+          }
+          if (row.getAttribute('data-tw-step-editable') !== null) {
+            try { row.removeAttribute('data-tw-step-editable') } catch (e) {}
+          }
+          continue
+        }
+        if (row.getAttribute('data-tw-step-editable') !== '1') {
+          try { row.setAttribute('data-tw-step-editable', '1') } catch (e) {}
+        }
+        if (existing !== null) {
+          if (existing.__twSid !== sid || existing.__twTurn !== parsed.turn || existing.__twStep !== parsed.step) {
+            existing.__twSid = sid
+            existing.__twTurn = parsed.turn
+            existing.__twStep = parsed.step
+            try {
+              existing.setAttribute('data-tw-step-turn', String(parsed.turn))
+              existing.setAttribute('data-tw-step-num', String(parsed.step))
+            } catch (e) {}
+          }
+          continue
+        }
+        var wrap = null
+        var btn = null
+        try {
+          wrap = document.createElement('div')
+          btn = document.createElement('button')
+        } catch (e) { wrap = null; btn = null }
+        if (wrap === null || btn === null) continue
+        wrap.setAttribute('class', 'tw-step-actions')
+        wrap.setAttribute('data-tw-step-actions', '1')
+        wrap.setAttribute('data-tw-step-turn', String(parsed.turn))
+        wrap.setAttribute('data-tw-step-num', String(parsed.step))
+        wrap.__twSid = sid
+        wrap.__twTurn = parsed.turn
+        wrap.__twStep = parsed.step
+        var label = (typeof L === 'object' && L && L.edit) ? L.edit : '编辑回复'
+        btn.setAttribute('type', 'button')
+        btn.setAttribute('class', 'tw-action tw-step-edit-btn')
+        btn.setAttribute('title', label)
+        btn.setAttribute('aria-label', label)
+        btn.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>'
+        if (typeof btn.addEventListener === 'function') {
+          ;(function (w) {
+            btn.addEventListener('click', function (ev) {
+              try { ev.stopPropagation(); ev.preventDefault() } catch (e) {}
+              twOpenStepEdit(w.__twSid, w.__twTurn, w.__twStep)
+            })
+          })(wrap)
+        }
+        try {
+          wrap.appendChild(btn)
+          row.appendChild(wrap)
+        } catch (e) {}
+      }
+    }
+
     function rwApply(sid) {
       var st = store.get(sid)
       if (!st) return
@@ -892,6 +1055,10 @@ window.__ModuleLoader__.load({
       var regens = st.regenerates || new Set()
       var retractions = st.retractions || new Map()
       var pendingFrom = st.pending && typeof st.pending.targetSeq === 'number' ? st.pending.targetSeq : null
+
+      // Intermediate assistant-step rows (inside `已完成分析`) need their hover
+      // edit button even before any edit/retract/rewind state exists.
+      try { twSyncStepButtons(sid) } catch (e) {}
 
       // 无状态时早退：本函数被 MutationObserver 挂在 document.body 上，
       // 每次聊天区任何变动（流式输出每帧都在变）都会进来一次。没有编辑、
@@ -1221,6 +1388,7 @@ window.__ModuleLoader__.load({
                 seq: res.seq,
                 text: res.text || '',
                 turn: turn !== null && turn !== undefined && turn !== '' ? turn : (typeof res.turn === 'number' ? res.turn : null),
+                step: typeof res.step === 'number' ? res.step : null,
               }
               emit()
             }
@@ -1300,6 +1468,7 @@ window.__ModuleLoader__.load({
           seq: activeModal.seq,
           initialText: activeModal.text,
           turn: activeModal.turn,
+          step: activeModal.step,
           onClose: () => { activeModal = null; emit() },
         })
       }
@@ -1410,7 +1579,13 @@ window.__ModuleLoader__.load({
               edits.set(seq, text)
               var rets = new Map(st.retractions)
               rets.delete(seq)
-              writeState(sid, { edits: edits, retractions: rets, sourceTexts: sources, turnBySeq: turns })
+              var steps = new Map(st.stepBySeq || new Map())
+              var resolvedStep = props.step
+              if ((resolvedStep === null || resolvedStep === undefined || resolvedStep === '') && typeof res.step === 'number') {
+                resolvedStep = res.step
+              }
+              if (resolvedStep !== null && resolvedStep !== undefined && resolvedStep !== '') steps.set(seq, Number(resolvedStep))
+              writeState(sid, { edits: edits, retractions: rets, sourceTexts: sources, turnBySeq: turns, stepBySeq: steps })
             }
             try { rwApply(sid) } catch (e) {}
             // A portaled action strip may not expose data-chat-turn. Re-read
@@ -1616,6 +1791,9 @@ window.__ModuleLoader__.load({
       '.tw-banner{width:100%;max-width:min(var(--dsh-composer-card-max-width,780px),100%);box-sizing:border-box;display:flex;align-items:center;gap:8px;background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-label-secondary,inherit);border-radius:10px;padding:6px 12px;font-size:13px;line-height:20px;margin:0 auto 6px}',
       '.tw-banner-icon{flex:none;font-size:14px}',
       '.tw-assistant-actions-group{display:inline-flex;align-items:center;gap:2px}',
+      '[data-tw-step-editable="1"]{position:relative}',
+      '.tw-step-actions{position:absolute;top:2px;right:4px;z-index:5;display:inline-flex;align-items:center;gap:2px;opacity:0;pointer-events:none;transition:opacity 80ms;background:var(--dsw-alias-bg-surface,rgba(30,30,46,.86));border-radius:14px;padding:1px;box-shadow:0 2px 8px rgba(0,0,0,.18)}',
+      '[data-tw-step-editable="1"]:hover>.tw-step-actions,[data-tw-step-editable="1"]:focus-within>.tw-step-actions{opacity:1;pointer-events:auto}',
       '.tw-modal-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;z-index:99999}',
       '.tw-modal{background:var(--dsw-alias-bg-surface,#1e1e2e);color:var(--dsw-alias-label-primary,#f8f9fa);width:440px;max-width:90vw;border-radius:14px;padding:20px;box-shadow:0 12px 36px rgba(0,0,0,0.35);display:flex;flex-direction:column;gap:14px;border:1px solid var(--dsw-alias-border-l1,rgba(255,255,255,0.1))}',
       '.tw-edit-modal{width:600px !important}',
@@ -1647,7 +1825,7 @@ window.__ModuleLoader__.load({
       try {
         post('/diag', {
           v: 'boot',
-          ver: '1.0.12',
+          ver: '1.0.20',
           hasSlots: !!(slots && typeof slots.inject === 'function' && typeof slots.register === 'function'),
         })
       } catch (e) {}

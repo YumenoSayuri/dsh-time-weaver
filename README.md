@@ -28,7 +28,7 @@
 | --- | --- | --- |
 | **回溯重填** Rewind | 用户消息操作行的「↺ 回退至此」 | 打断正在跑的回合；隐藏该消息及其后的尾部；原文与图片附件回填输入框；可再次编辑发送 |
 | **取消回溯** Cancel | 发送按钮左侧「✕」 | 撤销待定回溯，恢复全部行，并清空回溯自动回填的草稿 |
-| **原地编辑** Edit | AI 回复操作条「✏️ 编辑此回复」 | 弹窗修改正文；保存后**模型上下文**与**屏幕气泡**同时更新，保留分段换行 |
+| **原地编辑** Edit | AI 最终回复操作条「✏️ 编辑此回复」/ 中间过程步骤悬停「✏️」 | 弹窗修改正文；支持最终答复与「已完成分析」内的中间说明步骤；保存后**模型上下文**（保留 `tool_use` 等非文本块）与**屏幕气泡**同步更新，保留分段换行 |
 | **编辑提问** Edit User | 用户消息操作行「✏️ 编辑此消息」 | 弹窗修改已发送的提问；保存后模型上下文与气泡同步更新，图片/文件附件保留；可改用「保存并重新生成」连带重做回答 |
 | **撤回 / 删除** Retract | AI 回复操作条「🗑️」 | 该条回复从会话中整行隐去；模型侧读到的是可配置占位符（默认 `.`） |
 | **重新生成** Regenerate | AI 回复操作条「🔄」 | 旧回复的正文从上下文剔除并在屏幕上隐去，**工具调用块保留**（与 `tool/result` 继续配对）；主动唤醒新一轮生成，触发消息以 notice 形态折叠为一行提示 |
@@ -70,9 +70,10 @@
 
 几个关键点：
 
-1. **模型上下文**由 `session.deriveMessages()` 决定。Host 在它外面包了一层投影：被编辑的回复换成新正文，被编辑的提问替换其文本块（图片/文件附件块保留），被撤回的换成占位符，被回溯的区间与被重新生成的回复直接剔除。返回的 `content` 始终是标准 block 数组。
+1. **模型上下文**由 `session.deriveMessages()` 决定。Host 在它外面包了一层投影：被编辑/撤回的回复仅替换其文本块（保留 `tool_use` / `tool-call` / `reasoning` 等非文本块，正文清空时不塞空文本块），被编辑的提问替换其文本块（图片/文件附件块保留），被回溯的区间与被重新生成的回复直接剔除（含工具调用的回复在重新生成时仍保留工具块）。返回的 `content` 始终是标准 block 数组。
 2. **屏幕显示**不由事件驱动，而是插件按状态二次处理已渲染的行：
-   - 定位采用回合锚：先按 `data-chat-turn` 收齐本回合所有行，编辑时优先选带 `data-turn-process-answer` 的答案行，其次 `assistant-step`，绝不落到「已完成，用时 N 秒」的 `turn-process` 控制行。
+   - 定位采用 `(turn, step)` 精确锚定 + 回合锚回退：从 `data-chat-node-key` 解析 `assistant-step<turn>:<step>`，按步骤号精准命中对应行；缺省步骤号时优先选非过程成员的最终答案行（及旧版 `data-turn-process-answer`），绝不落到「已完成，用时 N 秒」的 `turn-process` 控制行。
+   - 针对新版 DSH 折叠过程组（「已完成分析」内带 `data-turn-process-member` 或早于最终步骤的 `assistant-step` 行），客户端在行右上角注入零布局抖动的悬停编辑按钮，点击后按 `(turn, step)` 拉取正文并打开同一编辑弹窗。
    - 编辑写入答案行里最大的 `MarkdownText` 块（`div[class*="markdown"]`）；推理块（`data-markdown-variant="compact"`）不参与，避免改到思维链。
    - 隐藏 = 整行 `display:none`；编辑在答案 Markdown 块内挂专用编辑层并隐藏原渲染节点，编辑层用宿主 `MarkdownText` 重新渲染 Markdown，不删除 React 管理的元素。
    - 用 `MutationObserver`（含 `characterData`）加 1.2s 兜底重放，抵抗 React 重渲染回滚。
@@ -91,8 +92,8 @@
 | POST | `/edit-user` | 编辑指定 seq 的用户消息；`resend: true` 时连带隐去旧尾部并重新发一轮 |
 | POST | `/retract` | 撤回指定 seq，返回 `originalText` |
 | POST | `/regenerate` | 剔除并重新生成，返回 `started` / `originalText` / `turn` |
-| GET | `/message` | 取某条消息的正文与状态 |
-| GET | `/state` | 完整状态：`pending` / `ranges` / `edits` / `userEdits` / `retractions` / `regenerates`（含 `turn` 与 `originalText`） |
+| GET | `/message` | 取某条消息的正文与状态（支持 `seq`、`messageId` 或 `turn` + `step` 查询） |
+| GET | `/state` | 完整状态：`pending` / `ranges` / `edits` / `userEdits` / `retractions` / `regenerates`（含 `turn`、`step` 与 `originalText`） |
 | GET·POST | `/config` | 读写全局配置（占位符） |
 | GET | `/image` | 取回被回溯消息引用的图片附件 |
 | POST | `/diag` | 客户端诊断上报，写入诊断日志 |
@@ -113,7 +114,7 @@
 ## 已知限制
 
 - **屏幕层是二次处理**，不是重写渲染器：定位依赖 DSH 当前的 DOM 结构（`data-chat-flow-key` / `data-chat-turn` / `data-chat-flow-kind`）。DSH 大版本调整聊天 DOM 时，需要跟着更新 `TW_ROW_SELECTOR` 与定位函数。
-- 一个回合可能包含多个 assistant 步骤（思维链、工具卡）。编辑/撤回/重生成作用在该回合的**最终回答**上。
+- 一个回合可能包含多个 assistant 步骤（思维链、工具卡、中间进度说明与最终回答）。原地编辑同时支持**最终回答**与过程组内的**中间文字步骤**（悬停出现编辑按钮）；撤回与重新生成作用在该回合的**最终回答**上。
 - 重新生成会额外落一条 notice 形态的上下文消息；这是触发新一轮的必要输入，不会显示成用户气泡。
 - 回溯区间一旦提交即持久化，隐藏的是旧尾部；新消息不会被吞。该行为不可通过界面撤销（需要直接改日志）。
 - 编辑用户消息只改这条消息本身，它下面已有的回答保持原样；要连回答一起重做，用弹窗里的「保存并重新生成」。
@@ -156,6 +157,13 @@ dsh-time-weaver/
 ---
 
 ## 版本历史
+
+### 1.0.20 (2026-12-13 09:44)
+- 支持编辑新版 DSH「已完成分析」过程组内的中间 AI 文字消息：新版 DSH 仅在回合末尾的 `TurnTailNodeView` 挂载 `conversation.chat.assistant-actions` 槽位，导致调用工具前的中间 `assistant-step` 进度说明没有编辑入口。现在客户端自动识别带正文的中间 `assistant-step` 行（跳过推理块与流式输出中的行，也不在已有底部操作条的最终回复上重复注入），在右上角挂载零布局抖动的悬停编辑按钮。
+- Host 侧支持按 `(turn, step)` 解析中间步骤：`/message` 与内部 `resolveSeq` 支持 `turn` + `step` 查询，`/edit`、`/message` 与 `/state` 同步返回 `step` 字段，刷新或切换会话后仍可精确区分同回合内的不同步骤。
+- 保护工具调用链不被中间步骤编辑破坏：`deriveMessages()` 对已编辑或撤回的 `assistant/message` 改为复用 `contentWithText()` 仅替换文本块，完整保留同一条消息里的 `tool_use` / `tool-call` / `reasoning` 块；将中间说明清空为空字符串时自动省略空文本块，避免触发严格 Anthropic 兼容端点的 400 错误。
+- 客户端屏幕回写升级为 `(turn, step)` 精确命中：从 `data-chat-node-key` 解析 `14:assistant-step<turn>:<step>`，编辑某一步时只改写该步对应 DOM，不误伤同回合其他步骤或最终回复；兼容新版已移除 `data-turn-process-answer` 属性的 DOM 结构。
+- 新增 22 条 host 与 client 回归测试，覆盖 `(turn, step)` 解析、保留 `tool_use` 投影、清空正文、空状态悬停按钮注入、幂等性以及同回合多步骤独立回写。
 
 ### 1.0.19 (2026-12-05 09:33)
 - 修复编辑/设置弹窗被压在底部并裁掉下半截：宿主 0.2.2+ 的输入框容器 `.composerSeat` 带 `will-change:transform`，会让它成为 `position:fixed` 的包含块；弹窗原本挂在 `conversation.input.overlay` 槽位里，于是以输入框为参照系定位。现在两个弹窗都经 `ReactDOM.createPortal` 挂到 `document.body`，恢复以视口为参照。React 树位置不变，状态与事件不受影响；`react-dom` 取不到时自动退回原地渲染。
